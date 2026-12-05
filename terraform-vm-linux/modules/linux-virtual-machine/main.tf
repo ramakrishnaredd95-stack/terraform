@@ -12,7 +12,10 @@ resource "azurerm_linux_virtual_machine" "this" {
   tags                            = merge(var.tags, each.value.tags)
 
   dynamic "admin_ssh_key" {
-    for_each = var.ssh_public_key != null ? [1] : []
+    # Use a map with a stable, non-sensitive key. Terraform resource for_each
+    # cannot use the numeric-list pattern here when the condition is derived
+    # from a sensitive input variable.
+    for_each = nonsensitive(var.ssh_public_key) != null ? { ssh = true } : {}
     content {
       username   = each.value.admin_username
       public_key = var.ssh_public_key
@@ -36,7 +39,7 @@ resource "azurerm_linux_virtual_machine" "this" {
   boot_diagnostics {}
 
   dynamic "identity" {
-    for_each = each.value.enable_managed_identity ? [1] : []
+    for_each = each.value.enable_managed_identity ? { identity = true } : {}
     content {
       type = "SystemAssigned"
     }
