@@ -188,3 +188,5 @@ jobs:
 
       - name: Apply destroy plan
         run: terraform apply -auto-approve linux-vm-destroy.tfplan
+
+
