@@ -1,0 +1,190 @@
+name: Linux VM Terraform
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Select an operation
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+      destroy_confirmation:
+        description: Type DESTROY only for a destroy operation
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TF_IN_AUTOMATION: true
+  TF_INPUT: false
+
+jobs:
+  checks:
+    name: Format, validate, TFLint, Checkov
+    if: github.event_name != 'workflow_dispatch' || inputs.operation == 'plan' || inputs.operation == 'apply'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform-vm-linux
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v5
+
+      - name: Format check
+        run: terraform fmt -check -recursive
+
+      - name: Initialize without backend
+        run: terraform init -backend=false
+
+      - name: Validate
+        run: terraform validate
+
+      - name: TFLint
+        run: |
+          tflint --init
+          tflint
+
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform-vm-linux
+          framework: terraform
+          quiet: true
+
+  plan:
+    name: Generate reviewed Terraform plan
+    if: github.event_name == 'workflow_dispatch' && (inputs.operation == 'plan' || inputs.operation == 'apply')
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: dev
+    defaults:
+      run:
+        working-directory: terraform-vm-linux
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure OIDC login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize
+        run: terraform init -backend=false
+
+      - name: Create plan
+        run: terraform plan -out=linux-vm.tfplan
+        env:
+          TF_VAR_admin_password: ${{ secrets.TF_VAR_ADMIN_PASSWORD }}
+          TF_VAR_ssh_public_key: ${{ secrets.TF_VAR_SSH_PUBLIC_KEY }}
+
+      - name: Save JSON plan
+        run: terraform show -json linux-vm.tfplan > linux-vm.tfplan.json
+
+      - name: Upload reviewed plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-vm-reviewed-plan-${{ github.run_id }}
+          path: |
+            terraform-vm-linux/linux-vm.tfplan
+            terraform-vm-linux/linux-vm.tfplan.json
+
+  apply:
+    name: Apply approved plan
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'
+    needs: plan
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: terraform-vm-linux
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download reviewed plan
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-vm-reviewed-plan-${{ github.run_id }}
+          path: terraform-vm-linux
+
+      - name: Azure OIDC login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize
+        run: terraform init -backend=false
+
+      - name: Apply exactly the reviewed plan
+        run: terraform apply -auto-approve linux-vm.tfplan
+        env:
+          TF_VAR_admin_password: ${{ secrets.TF_VAR_ADMIN_PASSWORD }}
+          TF_VAR_ssh_public_key: ${{ secrets.TF_VAR_SSH_PUBLIC_KEY }}
+
+  destroy:
+    name: Destroy after explicit confirmation
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'destroy' && inputs.destroy_confirmation == 'DESTROY'
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: terraform-vm-linux
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure OIDC login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Initialize
+        run: terraform init -backend=false
+
+      - name: Create destroy plan
+        run: terraform plan -destroy -out=linux-vm-destroy.tfplan
+        env:
+          TF_VAR_admin_password: ${{ secrets.TF_VAR_ADMIN_PASSWORD }}
+          TF_VAR_ssh_public_key: ${{ secrets.TF_VAR_SSH_PUBLIC_KEY }}
+
+      - name: Apply destroy plan
+        run: terraform apply -auto-approve linux-vm-destroy.tfplan
